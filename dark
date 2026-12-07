@@ -1,0 +1,726 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Soulslayer: Эхо Пепла</title>
+<style>
+  body { margin:0; overflow:hidden; background:#0a0a0a; font-family:monospace; user-select:none; }
+  canvas { display:block; cursor:crosshair; }
+  #death {
+    position:fixed; inset:0; display:none; align-items:center; justify-content:center;
+    background:rgba(0,0,0,0.88); color:#7a0000; font-size:clamp(40px,10vw,110px);
+    letter-spacing:clamp(5px,1.5vw,18px); text-shadow:0 0 30px #400; z-index:100;
+  }
+  #death.show { display:flex; animation:fade 0.6s; }
+  @keyframes fade { from { opacity:0; } to { opacity:1; } }
+  #tip {
+    position:fixed; bottom:12px; left:50%; transform:translateX(-50%);
+    color:#666; font-size:13px; text-align:center; pointer-events:none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="death">YOU DIED</div>
+<div id="tip">WASD двигаться · ПРОБЕЛ перекат · J атака · L лечение · E отдых у костра</div>
+<script>
+// ═══════════════════════════════════════════════════════════
+// SETUP
+// ═══════════════════════════════════════════════════════════
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+function resize() { canvas.width = innerWidth; canvas.height = innerHeight; }
+resize(); addEventListener('resize', resize);
+
+const keys = {};
+addEventListener('keydown', e => { 
+  const k = e.key === ' ' ? 'space' : e.key.toLowerCase();
+  keys[k] = true;
+  if ([' ','arrowup','arrowdown','arrowleft','arrowright'].includes(e.key.toLowerCase())) e.preventDefault();
+});
+addEventListener('keyup', e => {
+  const k = e.key === ' ' ? 'space' : e.key.toLowerCase();
+  keys[k] = false;
+});
+
+// ═══════════════════════════════════════════════════════════
+// UTILS
+// ═══════════════════════════════════════════════════════════
+const dist = (a,b) => Math.hypot(a.x-b.x, a.y-b.y);
+const angleTo = (a,b) => Math.atan2(b.y-a.y, b.x-a.x);
+const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
+const angleDiff = (a,b) => {
+  let d = b - a;
+  while (d > Math.PI) d -= Math.PI*2;
+  while (d < -Math.PI) d += Math.PI*2;
+  return d;
+};
+const rand = (a,b) => a + Math.random()*(b-a);
+
+// ═══════════════════════════════════════════════════════════
+// WORLD
+// ═══════════════════════════════════════════════════════════
+const WORLD = { w: 2000, h: 2000 };
+const camera = { x: 0, y: 0, shake: 0 };
+const particles = [];
+function spawnParticle(x, y, color, life = 0.5, size = 5) {
+  particles.push({ x, y, vx: rand(-100,100), vy: rand(-100,100), life, maxLife: life, color, size });
+}
+
+// ═══════════════════════════════════════════════════════════
+// PLAYER
+// ═══════════════════════════════════════════════════════════
+const player = {
+  x: 1000, y: 1200, r: 15,
+  hp: 100, maxHp: 100,
+  stam: 100, maxStam: 100,
+  stamRegenTimer: 0,
+  facing: -Math.PI/2,
+  speed: 220,
+  state: 'idle',
+  stateTime: 0,
+  rollDir: { x:0, y:0 },
+  iframes: 0,
+  attackCooldown: 0,
+  attackActive: 0,
+  attackHitDone: false,
+  flasks: 3, maxFlasks: 3,
+  souls: 0,
+  dead: false,
+};
+
+// ═══════════════════════════════════════════════════════════
+// ENEMY / BOSS
+// ═══════════════════════════════════════════════════════════
+class Enemy {
+  constructor(x, y, isBoss=false) {
+    this.x = x; this.y = y;
+    this.r = isBoss ? 42 : 20;
+    this.isBoss = isBoss;
+    this.maxHp = isBoss ? 450 : 60;
+    this.hp = this.maxHp;
+    this.speed = isBoss ? 130 : 150;
+    this.souls = isBoss ? 3000 : 100;
+    this.state = 'idle';
+    this.stateTime = 0;
+    this.facing = 0;
+    this.hitFlash = 0;
+    this.dead = false;
+    this.hitThisAttack = false;
+    this.attackRange = isBoss ? 110 : 60;
+    this.attackArc = isBoss ? 1.3 : 1.0;
+    this.windupTime = isBoss ? 0.75 : 0.5;
+    this.attackTime = 0.22;
+    this.recoverTime = isBoss ? 0.7 : 0.55;
+    this.damage = isBoss ? 32 : 16;
+    this.phase = 1;
+    this.idleDir = rand(0, Math.PI*2);
+    this.idleTimer = rand(0.5, 2);
+    this.attackDidHit = false;
+  }
+  
+  update(dt) {
+    if (this.dead) return;
+    if (this.hitFlash > 0) this.hitFlash -= dt;
+    
+    // Boss phase transition
+    if (this.isBoss && this.phase === 1 && this.hp <= this.maxHp * 0.5) {
+      this.phase = 2;
+      this.speed = 200;
+      this.windupTime = 0.5;
+      this.attackRange = 130;
+      this.state = 'chase';
+      camera.shake = 0.6;
+      for (let i=0; i<30; i++) spawnParticle(this.x, this.y, '#f33', 1, 8);
+    }
+    
+    const d = dist(this, player);
+    const canSee = !player.dead && d < (this.isBoss ? 900 : 420);
+    const towardPlayer = angleTo(this, player);
+    
+    switch (this.state) {
+      case 'idle': {
+        this.idleTimer -= dt;
+        if (this.idleTimer <= 0) {
+          this.idleDir = rand(0, Math.PI*2);
+          this.idleTimer = rand(1, 3);
+        }
+        this.x += Math.cos(this.idleDir) * 25 * dt;
+        this.y += Math.sin(this.idleDir) * 25 * dt;
+        if (canSee) this.state = 'chase';
+        break;
+      }
+      case 'chase': {
+        if (!canSee) { this.state = 'idle'; break; }
+        this.facing = towardPlayer;
+        if (d > this.attackRange * 0.85) {
+          this.x += Math.cos(towardPlayer) * this.speed * dt;
+          this.y += Math.sin(towardPlayer) * this.speed * dt;
+        } else {
+          this.state = 'windup';
+          this.stateTime = this.windupTime;
+          this.attackDidHit = false;
+        }
+        break;
+      }
+      case 'windup': {
+        this.facing = towardPlayer;
+        this.stateTime -= dt;
+        if (this.stateTime <= 0) {
+          this.state = 'attack';
+          this.stateTime = this.attackTime;
+          camera.shake = this.isBoss ? 0.25 : 0.1;
+        }
+        break;
+      }
+      case 'attack': {
+        this.stateTime -= dt;
+        if (!this.attackDidHit && dist(this, player) <= this.attackRange + player.r
+            && Math.abs(angleDiff(this.facing, towardPlayer)) < this.attackArc/2
+            && player.iframes <= 0 && !player.dead) {
+          this.attackDidHit = true;
+          damagePlayer(this.damage);
+          for (let i=0; i<6; i++) spawnParticle(player.x, player.y, '#c33', 0.4, 4);
+        }
+        if (this.stateTime <= 0) {
+          this.state = 'recover';
+          this.stateTime = this.recoverTime;
+        }
+        break;
+      }
+      case 'recover': {
+        this.stateTime -= dt;
+        if (this.stateTime <= 0) this.state = 'chase';
+        break;
+      }
+    }
+    
+    this.x = clamp(this.x, this.r, WORLD.w - this.r);
+    this.y = clamp(this.y, this.r, WORLD.h - this.r);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════
+// STATE MANAGEMENT
+// ═══════════════════════════════════════════════════════════
+const bonfire = { x: 1000, y: 1200 };
+let enemies = [];
+let boss = null;
+let droppedSouls = null;
+
+function setupWorld() {
+  enemies = [
+    new Enemy(700, 900),
+    new Enemy(1300, 900),
+    new Enemy(800, 600),
+    new Enemy(1200, 600),
+    new Enemy(600, 1400),
+    new Enemy(1400, 1400),
+  ];
+  boss = new Enemy(1000, 400, true);
+}
+
+function damagePlayer(amount) {
+  if (player.dead) return;
+  player.hp -= amount;
+  camera.shake = 0.35;
+  if (player.hp <= 0) {
+    player.hp = 0;
+    player.dead = true;
+    droppedSouls = { x: player.x, y: player.y, amount: player.souls };
+    player.souls = 0;
+    document.getElementById('death').classList.add('show');
+    setTimeout(() => {
+      respawnPlayer();
+      document.getElementById('death').classList.remove('show');
+    }, 3200);
+  }
+}
+
+function respawnPlayer() {
+  player.x = bonfire.x;
+  player.y = bonfire.y;
+  player.hp = player.maxHp;
+  player.stam = player.maxStam;
+  player.state = 'idle';
+  player.iframes = 1.5;
+  player.flasks = player.maxFlasks;
+  player.dead = false;
+  setupWorld();
+  if (droppedSouls) {
+    // Dropped souls persist, but if died again they're gone
+    // (in this prototype we keep them - more forgiving)
+  }
+}
+
+function restAtBonfire() {
+  player.hp = player.maxHp;
+  player.stam = player.maxStam;
+  player.flasks = player.maxFlasks;
+  player.iframes = 1;
+  setupWorld();
+  for (let i=0; i<15; i++) spawnParticle(bonfire.x, bonfire.y, '#ff8', 1, 6);
+}
+
+// ═══════════════════════════════════════════════════════════
+// UPDATE
+// ═══════════════════════════════════════════════════════════
+function updatePlayer(dt) {
+  if (player.dead) return;
+  
+  if (player.iframes > 0) player.iframes -= dt;
+  if (player.attackCooldown > 0) player.attackCooldown -= dt;
+  if (player.attackActive > 0) player.attackActive -= dt;
+  
+  if (player.stamRegenTimer > 0) player.stamRegenTimer -= dt;
+  else player.stam = Math.min(player.maxStam, player.stam + 42 * dt);
+  
+  // Bonfire rest
+  if (keys['e'] && dist(player, bonfire) < 60 && player.state === 'idle') {
+    restAtBonfire();
+    keys['e'] = false;
+  }
+  
+  // Roll
+  if (player.state === 'rolling') {
+    player.stateTime -= dt;
+    player.x += player.rollDir.x * 620 * dt;
+    player.y += player.rollDir.y * 620 * dt;
+    if (player.stateTime <= 0) player.state = 'idle';
+    player.x = clamp(player.x, player.r, WORLD.w - player.r);
+    player.y = clamp(player.y, player.r, WORLD.h - player.r);
+    return;
+  }
+  
+  // Heal
+  if (player.state === 'healing') {
+    player.stateTime -= dt;
+    if (player.stateTime <= 0) {
+      player.hp = Math.min(player.maxHp, player.hp + 50);
+      player.state = 'idle';
+      for (let i=0; i<8; i++) spawnParticle(player.x, player.y, '#5f5', 0.6, 5);
+    }
+    return;
+  }
+  
+  // Attack (locked in place)
+  if (player.state === 'attacking') {
+    player.stateTime -= dt;
+    if (player.stateTime <= 0) player.state = 'idle';
+    return;
+  }
+  
+  // Movement
+  let dx = 0, dy = 0;
+  if (keys['w'] || keys['arrowup']) dy -= 1;
+  if (keys['s'] || keys['arrowdown']) dy += 1;
+  if (keys['a'] || keys['arrowleft']) dx -= 1;
+  if (keys['d'] || keys['arrowright']) dx += 1;
+  const len = Math.hypot(dx, dy);
+  if (len > 0) { dx /= len; dy /= len; player.facing = Math.atan2(dy, dx); }
+  
+  // Roll input
+  if (keys['space'] && player.stam >= 25 && player.attackCooldown <= 0) {
+    player.stam -= 25;
+    player.stamRegenTimer = 1;
+    player.state = 'rolling';
+    player.stateTime = 0.36;
+    player.iframes = 0.28;
+    player.rollDir = len > 0 ? {x: dx, y: dy} : {x: Math.cos(player.facing), y: Math.sin(player.facing)};
+    keys['space'] = false;
+    for (let i=0; i<4; i++) spawnParticle(player.x, player.y, '#888', 0.35, 3);
+  }
+  // Attack input
+  else if (keys['j'] && player.stam >= 20 && player.attackCooldown <= 0) {
+    player.stam -= 20;
+    player.stamRegenTimer = 1.2;
+    player.state = 'attacking';
+    player.stateTime = 0.42;
+    player.attackActive = 0.18;
+    player.attackCooldown = 0.5;
+    player.attackHitDone = false;
+    // reset hit flags
+    const all = boss ? [...enemies, boss] : enemies;
+    all.forEach(e => e.hitThisAttack = false);
+    keys['j'] = false;
+  }
+  // Heal input
+  else if (keys['l'] && player.flasks > 0 && player.stam >= 5) {
+    player.flasks--;
+    player.stam -= 5;
+    player.state = 'healing';
+    player.stateTime = 1;
+    keys['l'] = false;
+  }
+  
+  player.x += dx * player.speed * dt;
+  player.y += dy * player.speed * dt;
+  player.x = clamp(player.x, player.r, WORLD.w - player.r);
+  player.y = clamp(player.y, player.r, WORLD.h - player.r);
+  
+  // Pick up dropped souls
+  if (droppedSouls && dist(player, droppedSouls) < 40) {
+    player.souls += droppedSouls.amount;
+    for (let i=0; i<12; i++) spawnParticle(droppedSouls.x, droppedSouls.y, '#9cf', 0.8, 4);
+    droppedSouls = null;
+  }
+}
+
+function checkPlayerAttack() {
+  if (player.state !== 'attacking' || player.attackActive <= 0 || player.attackHitDone) return;
+  player.attackHitDone = true;
+  
+  const reach = 58;
+  const arcHalf = 0.9;
+  const all = boss ? [...enemies, boss] : enemies;
+  
+  all.forEach(en => {
+    if (en.dead || en.hitThisAttack) return;
+    const d = dist(player, en);
+    if (d > reach + en.r) return;
+    if (Math.abs(angleDiff(player.facing, angleTo(player, en))) > arcHalf) return;
+    
+    en.hp -= 32;
+    en.hitFlash = 0.18;
+    en.hitThisAttack = true;
+    camera.shake = 0.2;
+    for (let i=0; i<7; i++) spawnParticle(en.x, en.y, '#f66', 0.5, 4);
+    
+    if (en.hp <= 0 && !en.dead) {
+      en.dead = true;
+      player.souls += en.souls;
+      for (let i=0; i<20; i++) spawnParticle(en.x, en.y, '#9cf', 0.9, 6);
+    }
+  });
+}
+
+function updateParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vx *= 0.95;
+    p.vy *= 0.95;
+    p.life -= dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════
+// RENDER
+// ═══════════════════════════════════════════════════════════
+function drawGround() {
+  // Dark textured ground
+  const grd = ctx.createRadialGradient(
+    canvas.width/2, canvas.height/2, 100,
+    canvas.width/2, canvas.height/2, canvas.width * 0.7
+  );
+  grd.addColorStop(0, '#1a1814');
+  grd.addColorStop(1, '#050505');
+  ctx.fillStyle = grd;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  
+  // Grid pattern for depth
+  ctx.strokeStyle = 'rgba(60,50,40,0.15)';
+  ctx.lineWidth = 1;
+  const gs = 100;
+  const startX = -((camera.x) % gs);
+  const startY = -((camera.y) % gs);
+  for (let x = startX; x < canvas.width; x += gs) {
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, canvas.height); ctx.stroke();
+  }
+  for (let y = startY; y < canvas.height; y += gs) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(canvas.width, y); ctx.stroke();
+  }
+}
+
+function drawBonfire() {
+  const sx = bonfire.x - camera.x;
+  const sy = bonfire.y - camera.y;
+  if (sx < -100 || sx > canvas.width + 100 || sy < -100 || sy > canvas.height + 100) return;
+  
+  // Glow
+  const glow = ctx.createRadialGradient(sx, sy, 0, sx, sy, 90);
+  glow.addColorStop(0, 'rgba(255,180,60,0.5)');
+  glow.addColorStop(1, 'rgba(255,120,0,0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(sx, sy, 90, 0, Math.PI*2); ctx.fill();
+  
+  // Sword in ground
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.strokeStyle = '#ccc';
+  ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(0, -25); ctx.lineTo(0, 15); ctx.stroke();
+  ctx.fillStyle = '#a55';
+  ctx.beginPath();
+  ctx.moveTo(0, -25);
+  ctx.lineTo(-6, -18);
+  ctx.lineTo(0, -12);
+  ctx.lineTo(6, -18);
+  ctx.closePath();
+  ctx.fill();
+  // Flame
+  ctx.fillStyle = 'rgba(255,140,30,0.9)';
+  ctx.beginPath();
+  ctx.ellipse(0, 5 + Math.sin(performance.now()*0.008)*2, 10, 16, 0, 0, Math.PI*2);
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255,220,100,0.9)';
+  ctx.beginPath();
+  ctx.ellipse(0, 5, 5, 9, 0, 0, Math.PI*2);
+  ctx.fill();
+  ctx.restore();
+  
+  // Interact hint
+  if (dist(player, bonfire) < 60) {
+    ctx.fillStyle = '#ddd';
+    ctx.font = 'bold 14px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('[E] Отдых', sx, sy - 55);
+  }
+}
+
+function drawDroppedSouls() {
+  if (!droppedSouls) return;
+  const sx = droppedSouls.x - camera.x;
+  const sy = droppedSouls.y - camera.y;
+  const t = performance.now() * 0.003;
+  const pulse = 1 + Math.sin(t) * 0.3;
+  
+  const glow = ctx.createRadialGradient(sx, sy, 0, sx, sy, 40*pulse);
+  glow.addColorStop(0, 'rgba(150,220,255,0.7)');
+  glow.addColorStop(1, 'rgba(100,180,255,0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(sx, sy, 40*pulse, 0, Math.PI*2); ctx.fill();
+  
+  ctx.fillStyle = '#bef';
+  ctx.beginPath(); ctx.arc(sx, sy, 8, 0, Math.PI*2); ctx.fill();
+}
+
+function drawEnemy(en) {
+  if (en.dead) return;
+  const sx = en.x - camera.x;
+  const sy = en.y - camera.y;
+  if (sx < -200 || sx > canvas.width + 200 || sy < -200 || sy > canvas.height + 200) return;
+  
+  const isBoss = en.isBoss;
+  const baseColor = en.hitFlash > 0 ? '#fff' : (isBoss ? '#3a0808' : '#5a1818');
+  const rimColor = isBoss ? (en.phase === 2 ? '#ff3333' : '#aa3333') : '#883333';
+  
+  // Telegraph - windup indicator
+  if (en.state === 'windup' && !isBoss) {
+    const p = 1 - en.stateTime / en.windupTime;
+    ctx.strokeStyle = `rgba(255,80,80,${0.3 + p*0.6})`;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(sx, sy, en.r + 15 + p*15, en.facing - en.attackArc/2, en.facing + en.attackArc/2);
+    ctx.stroke();
+  }
+  if (en.state === 'windup' && isBoss) {
+    const p = 1 - en.stateTime / en.windupTime;
+    ctx.strokeStyle = `rgba(255,30,30,${0.4 + p*0.6})`;
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.arc(sx, sy, en.r + 25 + p*25, en.facing - en.attackArc/2, en.facing + en.attackArc/2);
+    ctx.stroke();
+  }
+  
+  // Attack active arc
+  if (en.state === 'attack') {
+    const arcR = en.attackRange;
+    ctx.fillStyle = isBoss ? 'rgba(255,50,50,0.35)' : 'rgba(255,80,80,0.3)';
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.arc(sx, sy, arcR, en.facing - en.attackArc/2, en.facing + en.attackArc/2);
+    ctx.closePath();
+    ctx.fill();
+  }
+  
+  // Body
+  ctx.fillStyle = baseColor;
+  ctx.beginPath(); ctx.arc(sx, sy, en.r, 0, Math.PI*2); ctx.fill();
+  
+  ctx.strokeStyle = rimColor;
+  ctx.lineWidth = isBoss ? 4 : 2;
+  ctx.stroke();
+  
+  // Eyes
+  const eyeOff = en.r * 0.5;
+  const eyeSize = isBoss ? 5 : 3;
+  const ex1 = sx + Math.cos(en.facing - 0.5) * eyeOff;
+  const ey1 = sy + Math.sin(en.facing - 0.5) * eyeOff;
+  const ex2 = sx + Math.cos(en.facing + 0.5) * eyeOff;
+  const ey2 = sy + Math.sin(en.facing + 0.5) * eyeOff;
+  ctx.fillStyle = isBoss && en.phase === 2 ? '#ff0' : '#f33';
+  ctx.beginPath(); ctx.arc(ex1, ey1, eyeSize, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(ex2, ey2, eyeSize, 0, Math.PI*2); ctx.fill();
+}
+
+function drawPlayer() {
+  if (player.dead) return;
+  const sx = player.x - camera.x;
+  const sy = player.y - camera.y;
+  
+  // Iframe glow
+  if (player.iframes > 0) {
+    ctx.fillStyle = 'rgba(150,200,255,0.3)';
+    ctx.beginPath(); ctx.arc(sx, sy, player.r + 8, 0, Math.PI*2); ctx.fill();
+  }
+  
+  // Attack arc
+  if (player.state === 'attacking' && player.attackActive > 0) {
+    ctx.fillStyle = 'rgba(220,220,180,0.35)';
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.arc(sx, sy, 55, player.facing - 0.9, player.facing + 0.9);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,200,0.8)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(sx, sy, 55, player.facing - 0.9, player.facing + 0.9);
+    ctx.stroke();
+  }
+  
+  // Body
+  ctx.fillStyle = player.state === 'healing' ? '#5a8' : '#888';
+  ctx.beginPath(); ctx.arc(sx, sy, player.r, 0, Math.PI*2); ctx.fill();
+  ctx.strokeStyle = '#ddd';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  
+  // Direction indicator
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(sx + Math.cos(player.facing) * player.r * 0.7, sy + Math.sin(player.facing) * player.r * 0.7);
+  ctx.lineTo(sx + Math.cos(player.facing) * player.r * 1.5, sy + Math.sin(player.facing) * player.r * 1.5);
+  ctx.stroke();
+}
+
+function drawParticles() {
+  particles.forEach(p => {
+    const sx = p.x - camera.x;
+    const sy = p.y - camera.y;
+    const a = p.life / p.maxLife;
+    ctx.fillStyle = p.color;
+    ctx.globalAlpha = a;
+    ctx.beginPath(); ctx.arc(sx, sy, p.size * a, 0, Math.PI*2); ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+}
+
+function drawHUD() {
+  // HP bar
+  const bw = 320, bh = 18, bx = 30, by = 30;
+  ctx.fillStyle = '#222';
+  ctx.fillRect(bx-2, by-2, bw+4, bh+4);
+  ctx.fillStyle = '#5a1a1a';
+  ctx.fillRect(bx, by, bw, bh);
+  ctx.fillStyle = '#a00';
+  ctx.fillRect(bx, by, bw * (player.hp/player.maxHp), bh);
+  ctx.strokeStyle = '#888';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(bx, by, bw, bh);
+  
+  // Stamina
+  const sy2 = by + bh + 6;
+  ctx.fillStyle = '#222';
+  ctx.fillRect(bx-2, sy2-2, bw+4, bh+4);
+  ctx.fillStyle = '#1a3a1a';
+  ctx.fillRect(bx, sy2, bw, bh);
+  ctx.fillStyle = '#3a8a3a';
+  ctx.fillRect(bx, sy2, bw * (player.stam/player.maxStam), bh);
+  ctx.strokeStyle = '#888';
+  ctx.strokeRect(bx, sy2, bw, bh);
+  
+  // Souls
+  ctx.fillStyle = '#adf';
+  ctx.font = 'bold 20px monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText(`ДУШИ: ${player.souls}`, bx, by + bh + 70);
+  
+  // Flasks
+  ctx.fillStyle = '#5f5';
+  ctx.font = 'bold 18px monospace';
+  let flaskStr = 'ФЛЯГИ: ';
+  for (let i=0; i<player.maxFlasks; i++) flaskStr += (i < player.flasks ? '◆ ' : '◇ ');
+  ctx.fillText(flaskStr, bx, by + bh + 100);
+  
+  // Boss health bar
+  if (boss && !boss.dead) {
+    const bbw = Math.min(700, canvas.width - 100);
+    const bbx = (canvas.width - bbw) / 2;
+    const bby = canvas.height - 70;
+    ctx.fillStyle = '#111';
+    ctx.fillRect(bbx-3, bby-3, bbw+6, 26);
+    ctx.fillStyle = '#2a0808';
+    ctx.fillRect(bbx, bby, bbw, 20);
+    const hpPct = boss.hp / boss.maxHp;
+    ctx.fillStyle = boss.phase === 2 ? '#d00' : '#a11';
+    ctx.fillRect(bbx, bby, bbw * hpPct, 20);
+    ctx.strokeStyle = '#c88';
+    ctx.strokeRect(bbx, bby, bbw, 20);
+    ctx.fillStyle = '#ddd';
+    ctx.font = 'bold 14px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(boss.phase === 2 ? 'ХРАНИТЕЛЬ ПЕПЛА — ФАЗА II' : 'ХРАНИТЕЛЬ ПЕПЛА', canvas.width/2, bby - 10);
+  }
+  
+  // Vignette
+  const vg = ctx.createRadialGradient(canvas.width/2, canvas.height/2, canvas.height*0.4, canvas.width/2, canvas.height/2, canvas.height*0.9);
+  vg.addColorStop(0, 'rgba(0,0,0,0)');
+  vg.addColorStop(1, 'rgba(0,0,0,0.7)');
+  ctx.fillStyle = vg;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+}
+
+// ═══════════════════════════════════════════════════════════
+// MAIN LOOP
+// ═══════════════════════════════════════════════════════════
+let lastTime = performance.now();
+
+function frame(now) {
+  const dt = Math.min((now - lastTime) / 1000, 0.05);
+  lastTime = now;
+  
+  // Update
+  updatePlayer(dt);
+  checkPlayerAttack();
+  if (boss) boss.update(dt);
+  enemies.forEach(e => e.update(dt));
+  updateParticles(dt);
+  
+  // Camera
+  camera.x = player.x - canvas.width/2;
+  camera.y = player.y - canvas.height/2;
+  camera.x = clamp(camera.x, 0, Math.max(0, WORLD.w - canvas.width));
+  camera.y = clamp(camera.y, 0, Math.max(0, WORLD.h - canvas.height));
+  
+  if (camera.shake > 0) {
+    camera.x += rand(-1,1) * camera.shake * 12;
+    camera.y += rand(-1,1) * camera.shake * 12;
+    camera.shake -= dt * 2.5;
+  }
+  
+  // Render
+  drawGround();
+  drawBonfire();
+  drawDroppedSouls();
+  if (boss) drawEnemy(boss);
+  enemies.forEach(drawEnemy);
+  drawPlayer();
+  drawParticles();
+  drawHUD();
+  
+  requestAnimationFrame(frame);
+}
+
+// ═══════════════════════════════════════════════════════════
+// START
+// ═══════════════════════════════════════════════════════════
+setupWorld();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
